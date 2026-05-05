@@ -2,7 +2,9 @@ package resource
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	corev1 "buf.build/gen/go/formal/core/protocolbuffers/go/core/v1"
@@ -144,6 +146,13 @@ func ResourceForm() *schema.Resource {
 													Description: "Optional payload for options retrieval.",
 													Type:        schema.TypeMap,
 													Optional:    true,
+												},
+												"input_json": {
+													Description:  "Optional payload for options retrieval as a JSON object string. Use this when the payload contains non-string JSON values such as numbers, booleans, arrays, or nested objects. Mutually exclusive with input.",
+													Type:         schema.TypeString,
+													Optional:     true,
+													ValidateFunc: validateJSONObjectString,
+													StateFunc:    canonicalizeJSONString,
 												},
 												"transform": {
 													Description: "CEL expression that transforms the response into options.",
@@ -356,13 +365,32 @@ func expandTerraformFormFieldConfig(configMap map[string]interface{}, fieldIndex
 				Transform:     optionsSourceMap["transform"].(string),
 			}
 
-			rawInput, hasInput := optionsSourceMap["input"]
-			if hasInput && rawInput != nil {
-				inputMap, ok := rawInput.(map[string]interface{})
-				if !ok {
-					return nil, fmt.Errorf("field[%d].config.options_source.input has invalid structure", fieldIndex)
+			rawInputJSON, _ := optionsSourceMap["input_json"].(string)
+			rawInputJSON = strings.TrimSpace(rawInputJSON)
+			hasInputJSON := rawInputJSON != ""
+
+			rawInput := optionsSourceMap["input"]
+			inputMap, hasInputValues, err := expandTerraformFormFieldOptionsSourceInput(rawInput)
+			if err != nil {
+				return nil, fmt.Errorf("field[%d].config.options_source.input has invalid structure", fieldIndex)
+			}
+
+			if hasInputJSON {
+				if hasInputValues {
+					return nil, fmt.Errorf("field[%d].config.options_source.input and input_json are mutually exclusive", fieldIndex)
 				}
 
+				inputJSONMap, err := parseJSONObjectString(rawInputJSON)
+				if err != nil {
+					return nil, fmt.Errorf("field[%d].config.options_source.input_json is invalid JSON: %w", fieldIndex, err)
+				}
+
+				inputStruct, err := structpb.NewStruct(inputJSONMap)
+				if err != nil {
+					return nil, fmt.Errorf("field[%d].config.options_source.input_json is invalid: %w", fieldIndex, err)
+				}
+				optionsSource.Input = inputStruct
+			} else if hasInputValues {
 				inputStruct, err := structpb.NewStruct(inputMap)
 				if err != nil {
 					return nil, fmt.Errorf("field[%d].config.options_source.input is invalid: %w", fieldIndex, err)
@@ -379,6 +407,19 @@ func expandTerraformFormFieldConfig(configMap map[string]interface{}, fieldIndex
 	}
 
 	return config, nil
+}
+
+func expandTerraformFormFieldOptionsSourceInput(rawInput interface{}) (map[string]interface{}, bool, error) {
+	if rawInput == nil {
+		return nil, false, nil
+	}
+
+	inputMap, ok := rawInput.(map[string]interface{})
+	if !ok {
+		return nil, false, fmt.Errorf("input has invalid structure")
+	}
+
+	return inputMap, len(inputMap) > 0, nil
 }
 
 func flattenProtoFormFields(protoFields []*corev1.FormField) []interface{} {
@@ -435,7 +476,12 @@ func flattenProtoFormFieldConfig(protoConfig *corev1.FormFieldConfig) map[string
 		}
 
 		if protoConfig.OptionsSource.Input != nil {
-			optionsSource["input"] = protoConfig.OptionsSource.Input.AsMap()
+			inputMap := protoConfig.OptionsSource.Input.AsMap()
+			if terraformMapContainsOnlyStrings(inputMap) {
+				optionsSource["input"] = inputMap
+			} else {
+				optionsSource["input_json"] = mustCanonicalJSONString(inputMap)
+			}
 		}
 
 		config["options_source"] = []interface{}{optionsSource}
@@ -446,4 +492,53 @@ func flattenProtoFormFieldConfig(protoConfig *corev1.FormFieldConfig) map[string
 	}
 
 	return config
+}
+
+func terraformMapContainsOnlyStrings(inputMap map[string]interface{}) bool {
+	for _, value := range inputMap {
+		if _, ok := value.(string); !ok {
+			return false
+		}
+	}
+
+	return true
+}
+
+func validateJSONObjectString(value interface{}, key string) ([]string, []error) {
+	if _, err := parseJSONObjectString(value.(string)); err != nil {
+		return nil, []error{fmt.Errorf("%s must be a valid JSON object: %w", key, err)}
+	}
+
+	return nil, nil
+}
+
+func canonicalizeJSONString(value interface{}) string {
+	canonicalJSON, err := parseJSONObjectString(value.(string))
+	if err != nil {
+		return value.(string)
+	}
+
+	return mustCanonicalJSONString(canonicalJSON)
+}
+
+func parseJSONObjectString(inputJSON string) (map[string]interface{}, error) {
+	var inputMap map[string]interface{}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(inputJSON)), &inputMap); err != nil {
+		return nil, err
+	}
+
+	if inputMap == nil {
+		return nil, fmt.Errorf("expected JSON object")
+	}
+
+	return inputMap, nil
+}
+
+func mustCanonicalJSONString(inputMap map[string]interface{}) string {
+	canonicalJSON, err := json.Marshal(inputMap)
+	if err != nil {
+		return "{}"
+	}
+
+	return string(canonicalJSON)
 }
